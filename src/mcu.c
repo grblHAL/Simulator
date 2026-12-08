@@ -27,6 +27,7 @@
 
 #include "mcu.h"
 #include "simulator.h"
+#include "driver.h"
 #include "grbl/hal.h"
 
 static volatile bool irq_enable = false;
@@ -40,9 +41,12 @@ static inline bool isr_enter (void)
 {
     on_isr_thread = true;
     atomic_store(&in_isr, 1);
+
     if(atomic_load(&irq_on))
         return true;
+
     atomic_store(&in_isr, 0);
+
     return false;
 }
 
@@ -80,7 +84,7 @@ void mcu_reset (void)
 {
     uint_fast8_t i;
 
-	atomic_store(&irq_on, false);
+    atomic_store(&irq_on, false);
  
     for(i = 0; i < IRQ_N_HANDLERS; i++)
         isr[i] = default_handler;
@@ -122,10 +126,30 @@ void mcu_enable_interrupts (void)
     atomic_store(&irq_on, true);
 }
 
+// The stepper interrupt fires only while the grbl thread has run within the last STEPPER_PACE_TICKS of simulated
+// time; otherwise it is held - the timer stays due and the frame ends so the host can run grbl (st_prep_buffer).
+// Only the stepper waits: serial, SysTick and dwell keep their simulated time.
+#define STEPPER_PACE_TICKS (F_CPU / 1000) // 1 ms of machine time; a segment is ~10 ms and the buffer holds several
+
+static bool stepper_may_fire (void)
+{
+    static uint32_t pulse_seen = 0;
+    static uint64_t pulse_clock = 0;
+
+    uint32_t pulse = sim.grbl_pulse;
+
+    if(pulse != pulse_seen) {
+        pulse_seen = pulse;
+        pulse_clock = sim.masterclock;
+    }
+
+    return sim.masterclock - pulse_clock <= STEPPER_PACE_TICKS;
+}
+
 void mcu_disable_interrupts (void)
 {
     atomic_store(&irq_on, false);
-	// An ISR disabling interrupts must not wait for itself.
+    // An ISR disabling interrupts must not wait for itself.
     if(!on_isr_thread) {
         while(atomic_load(&in_isr))
             sim_yield();
@@ -161,10 +185,15 @@ void mcu_master_clock (void)
                 if(timer[i].value == 0)
                     timer[i].value = timer[i].load;
                 else if(--timer[i].value == 0) {
+                    if(i == STEPPER_TIMER && timer[i].irq_enable && atomic_load(&irq_on) && !stepper_may_fire()) {
+                        timer[i].value = 1;      // still due, fires once grbl has run
+                        sim.stepper_held = true;
+                        continue;
+                    }
                     if(timer[i].irq_enable && isr_enter()) {
                         isr[Timer0_IRQ + i]();
-						isr_exit();
-                   }
+                        isr_exit();
+                    }
                     timer[i].value = timer[i].load;
                 }
             }
@@ -188,8 +217,8 @@ void mcu_master_clock (void)
         else if(--systick_timer.value == 0) {
             if(systick_timer.irq_enable && isr_enter()) {
                 isr[Systick_IRQ]();
-				isr_exit();
-			}
+                isr_exit();
+            }
             systick_timer.value = systick_timer.load;
         }
     }
@@ -316,8 +345,8 @@ void simulate_serial (void)
 
     if((uart.tx_irq = uart.tx_irq_enable) && isr_enter()) {
         isr[UART_IRQ]();
-		isr_exit();
-	}
+        isr_exit();
+    }
 
     // Deliver at most one byte per grbl main-loop pass (see sim_process_realtime):
     // a pulse of 0 means the grbl thread is still booting and would flush the input,
@@ -326,8 +355,16 @@ void simulate_serial (void)
     static uint32_t pulse_seen = 0;
 
     if(sim.grbl_pulse != pulse_seen && uart.rx_irq_enable && !uart.rx_irq && isr_enter()) {
-        if(hal.stream.get_rx_buffer_free() > 100) {
+        // Hold input back only while grbl's RX buffer is actually full: a held byte also holds the realtime
+        // commands queued behind it. Still one byte per main-loop pass, so the buffer is never overrun.
+        if(hal.stream.get_rx_buffer_free() > 0) {
             uint8_t char_in = sim.getchar();
+            // stdin closed (platform_poll_stdin returns 0xFF from then on): the sender is gone for good, so stop
+            // once idle as ^F does, instead of feeding 0xFF to grbl at full speed forever
+            if(char_in == 0xFF && !sim.socket_fd) {
+                sim.exit = exit_REQ;
+                char_in = 0;
+            }
             if(char_in) {
                 pulse_seen = sim.grbl_pulse;
                 uart.rx_data = char_in;

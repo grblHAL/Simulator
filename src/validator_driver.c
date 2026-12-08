@@ -154,10 +154,24 @@ uint16_t serial_get_rx_buffer_available()
     return RX_BUFFER_SIZE;
 }
 
+static void stepperDisableMotors (axes_signals_t axes, squaring_mode_t mode)
+{
+}
+
+static axes_signals_t stepperGetGanged (bool auto_squared)
+{
+	return (axes_signals_t){0};
+}
+
+static uint32_t getElapsedTicks (void)
+{
+	return 0;
+}
+
 bool driver_init ()
 {
     hal.info = "Validator";
-    hal.driver_version = "261007";
+    hal.driver_version = "261208";
     hal.driver_setup = driver_setup;
     hal.rx_buffer_size = RX_BUFFER_SIZE;
     hal.f_step_timer = F_CPU;
@@ -169,9 +183,11 @@ bool driver_init ()
     hal.stepper.enable = stepperEnable;
     hal.stepper.cycles_per_tick = stepperCyclesPerTick;
     hal.stepper.pulse_start = stepperPulseStart;
+	hal.stepper.disable_motors = stepperDisableMotors;
+    hal.stepper.get_ganged = stepperGetGanged;
+    hal.get_elapsed_ticks = getElapsedTicks;
 
     hal.limits.enable = limitsEnable;
-
     hal.limits.get_state = limitsGetState;
 
     hal.coolant.set_state = coolantSetState;

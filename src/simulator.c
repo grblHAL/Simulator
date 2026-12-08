@@ -111,13 +111,20 @@ void sim_loop (void)
     // now that event skipping allows huge simulated spans per control frame
     const uint64_t max_ticks_per_frame = (uint64_t)1 << 40;
 
-    int32_t sleep_time_us = 0; // sleep time per control frame
     uint64_t ticks_per_frame = F_CPU / 100; // start simulating a few ticks before entering the control loop
     uint64_t target_ticks = ticks_per_frame;
     uint32_t ns_prev = platform_ns();
     uint64_t next_byte_tick = F_CPU;   //wait 1 sec (sim time) before reading IO.
+    // with a speed-up set, one frame never covers more simulated time than one control frame at that speed-up
+    const uint64_t nominal_ticks_per_frame = args.speedup
+                    ? scale_ticks_per_frame(1, F_CPU / 1e9 * control_frame_ns * args.speedup, max_ticks_per_frame)
+                    : max_ticks_per_frame;
 
     while (sim.exit != exit_OK  ) { //don't quit until idle
+
+        uint32_t ns_frame_start = platform_ns(); // what simulating this frame costs in real time
+        uint64_t frame_start_ticks = sim.masterclock;
+
         while (sim.masterclock < target_ticks) {
 
             // Jump over ticks where provably nothing happens: no timer expiry or
@@ -162,58 +169,46 @@ void sim_loop (void)
             // prevent overlong catchup with target ticks and waiting at the end
             if (sim.exit == exit_OK)
                 return;
+            // the stepper is waiting for the grbl thread (mcu.c): end the frame here and give the host a moment to
+            // run it, instead of ticking on one by one with nothing able to move
+            if (sim.stepper_held) {
+                sim.stepper_held = false;
+                target_ticks = sim.masterclock;
+                platform_sleep(100);
+                break;
+            }
         }
 
-        // calculate current speedup ...
+        // The frame just simulated stands for ticks_done / F_CPU seconds of machine time, which at a speed-up of N
+        // is that divided by N in real time: sleep whatever of it the simulating did not use.
         uint32_t ns_now = platform_ns();
-        uint32_t ns_elapsed = (ns_now - ns_prev);
-        if (ns_elapsed == 0)
-            ns_elapsed = 1;
-        ns_prev = ns_now;
-        uint32_t rt_ticks_per_frame = F_CPU / 1e9 * ns_elapsed;
-        sim.speedup = (double)ticks_per_frame / rt_ticks_per_frame;
-
-        // ... and how many ticks to simulate next
+        uint32_t ns_busy = ns_now - ns_frame_start;
+        if (ns_busy == 0)
+            ns_busy = 1;
+        uint64_t ticks_done = sim.masterclock - frame_start_ticks;
         if (args.speedup) {
-            // Never let a frame cover more than its real-time
-            // share, and never sleep more than a couple of frames. Without these
-            // the "host too slow" branch could grow the frame to 2^40 ticks (event
-            // skipping makes such frames cheap), run hours of sim time ahead, and
-            // then sleep for minutes to let the wall clock catch up - a hang.
-            const uint64_t rt_ticks_per_control_frame = scale_ticks_per_frame(1, F_CPU / 1e9 * control_frame_ns * args.speedup, max_ticks_per_frame);
-            const int32_t max_sleep_us = 2 * (int32_t)(control_frame_ns / 1000);            // aim for the target speed up, i.e. approximate (scaled) real time
-            float speedup_error = args.speedup - sim.speedup;
-            // a negative time-error means the host was too fast
-            // a positive time error means the either the host was too slow or we waited too long
-            double time_error = (double)speedup_error * ns_elapsed / 1000.0;
-            int32_t time_error_us = time_error > 1e9 ? 1000000000 : (time_error < -1e9 ? -1000000000 : (int32_t)time_error);
-            // for the actual error in the sleep time, we need to remove the previous wait time
-            int32_t sleep_error_us = time_error_us - sleep_time_us;
-            sleep_time_us = -1 * sleep_error_us; // looks like a simple P-controler is just fine
-            if (sleep_time_us > max_sleep_us)
-                sleep_time_us = max_sleep_us;
-            if (sleep_time_us > 0) {
-                // we've been too fast (which is good), so let's wait a bit...
-                platform_sleep(sleep_time_us);
-                // ... and schedule as many ticks as the desired speedup requires for the next frame
-                ticks_per_frame = scale_ticks_per_frame(1, F_CPU / 1e9 * control_frame_ns * args.speedup, max_ticks_per_frame);
-				if (ticks_per_frame > rt_ticks_per_control_frame)
-                    ticks_per_frame = rt_ticks_per_control_frame;
+            double wanted_ns = (double)ticks_done * 1e9 / F_CPU / args.speedup;
+            if (wanted_ns > (double)ns_busy) {
+                // the host has been fast enough: wait out the rest of the frame's real time
+                platform_sleep((long)((wanted_ns - (double)ns_busy) / 1000.0));
+                ticks_per_frame = nominal_ticks_per_frame;
+            } else {
+                // the host has been too slow for the asked speed-up: do not wait, and schedule only as many ticks
+                // as fit one control frame at the speed just measured, so frames do not grow longer and longer
+                ticks_per_frame = scale_ticks_per_frame(ticks_done ? ticks_done : 1, (double)control_frame_ns / ns_busy, nominal_ticks_per_frame);
             }
-            else {
-                // the host has been too slow to fullfill the desired realtime speedup.
-                // so we do not wait and schedule only as many ticks for the next frame as we're
-                // able to execute in the control fame's time to prevent it from getting longer and longer.
-                sleep_time_us = 0;
-                ticks_per_frame = scale_ticks_per_frame(ticks_per_frame, (double)control_frame_ns / ns_elapsed, max_ticks_per_frame);
-            }
-        }
-        else {
+        } else {
             // aim to maximize the simulated ticks thoughput by filling the control frame
             // completely, based on our current knowledge of the time it takes to simulate ticks.
-            ticks_per_frame = scale_ticks_per_frame(ticks_per_frame, (double)control_frame_ns / ns_elapsed, max_ticks_per_frame);
+            ticks_per_frame = scale_ticks_per_frame(ticks_per_frame, (double)control_frame_ns / ns_busy, max_ticks_per_frame);
         }
-
+        // report the speed-up actually reached over the whole frame, sleep included
+        uint32_t ns_after = platform_ns();
+        uint32_t ns_elapsed = ns_after - ns_prev;
+        if (ns_elapsed == 0)
+            ns_elapsed = 1;
+        ns_prev = ns_after;
+        sim.speedup = (double)ticks_done / (F_CPU / 1e9 * ns_elapsed);
         target_ticks += ticks_per_frame;
     }
 }
