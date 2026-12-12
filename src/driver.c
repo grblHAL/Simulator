@@ -453,7 +453,7 @@ bool driver_init ()
     systick_timer.enable = 1;
 
     hal.info = "Simulator";
-    hal.driver_version = "261112";
+    hal.driver_version = "261212";
     hal.driver_setup = driver_setup;
     hal.rx_buffer_size = RX_BUFFER_SIZE;
     hal.f_step_timer = F_CPU;
@@ -508,6 +508,8 @@ bool driver_init ()
     hal.nvs.memcpy_to_nvs = memcpy_to_eeprom;
     hal.nvs.memcpy_from_nvs = memcpy_from_eeprom;
 
+	hal.irq_enable = mcu_enable_interrupts;
+	hal.irq_disable = mcu_disable_interrupts;
     hal.set_bits_atomic = bitsSetAtomic;
     hal.clear_bits_atomic = bitsClearAtomic;
     hal.set_value_atomic = valueSetAtomic;
